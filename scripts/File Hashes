@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+import os
+import hashlib
+import threading
+from urllib.parse import unquote, urlparse
+
+import gi
+gi.require_version('Gdk', '4.0')
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import GLib, Gdk, Gio, Gtk, Adw
+
+
+# Add here the algorithms you need. Keep in mind that each additional algorithm
+# significantly increases the overall time it takes to calculate hashes. 
+# To see the algorithms available for your environment, run:
+# python -c 'import hashlib; list(map(print, sorted(hashlib.algorithms_available)))'
+ALGORITHMS = ('md5', 'sha1', 'sha256')
+
+# Strings (translate into the language you need)
+WINDOW_TITLE      = "File Hashes"
+ERR_STATUS_TITLE  = "No files selected"
+ERR_STATUS_DESC   = "Please select valid files to calculate hashes"
+PROC_STATUS_TITLE = "Processing..."
+PROC_STATUS_DESC  = "Large files may take some time to process"
+COPY_BTN_TOOLTIP  = "Copy {} hash"
+COPY_TOAST_TITLE  = "{} copied to clipboard"
+RESULTS_ERR_DESC  = "Error reading file: {}"
+
+
+class FileHashesApp(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id='ru.lufog.NautilusScripts.FileHashes', 
+            flags=Gio.ApplicationFlags.NON_UNIQUE
+        )
+        self.toast_overlay = Adw.ToastOverlay()
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+
+
+    def do_activate(self):
+        self.setup_ui()
+        
+        files = self.get_selected_files()
+        if not files:
+            self.show_status_page(ERR_STATUS_TITLE, ERR_STATUS_DESC, "face-sad-symbolic")
+        else:
+            self.show_status_page(PROC_STATUS_TITLE, PROC_STATUS_DESC, "process-working-symbolic")
+            threading.Thread(target=self.compute_hashes, args=(files,), daemon=True).start()
+
+
+    def setup_ui(self):
+        window = Adw.ApplicationWindow(
+            application=self, 
+            title=WINDOW_TITLE, 
+            default_width=480, 
+            default_height=400
+        )
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect('key-pressed', self.on_key_press)
+        window.add_controller(key_ctrl)
+
+        self.toast_overlay.set_child(self.stack)
+
+        view = Adw.ToolbarView(content=self.toast_overlay)
+        view.add_top_bar(Adw.HeaderBar())
+        window.set_content(view)
+        window.present()
+
+
+    def show_status_page(self, title, desc, icon):
+        status = Adw.StatusPage(title=title, description=desc, icon_name=icon)
+        if icon == "process-working-symbolic":
+            status.set_paintable(Adw.SpinnerPaintable(widget=status))
+
+        self.replace_stack_child("status", status)
+
+
+    def replace_stack_child(self, name, widget):
+        if old := self.stack.get_child_by_name(name):
+            self.stack.remove(old)
+        self.stack.add_named(widget, name)
+        self.stack.set_visible_child_name(name)
+
+
+    def create_row(self, label, value):
+        row = Adw.ActionRow(
+            title=label, 
+            subtitle=value,
+            subtitle_selectable=True, 
+            subtitle_lines=1,
+            css_classes=['property']
+        )
+
+        copy_btn = Gtk.Button(
+            icon_name='edit-copy-symbolic', 
+            tooltip_text=COPY_BTN_TOOLTIP.format(label), 
+            valign=Gtk.Align.CENTER, 
+            css_classes=['flat']
+        )
+        copy_btn.connect('clicked', self.on_copy, value, label)
+
+        row.add_suffix(copy_btn)
+        return row
+
+
+    def on_key_press(self, ctrl, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            ctrl.get_widget().close()
+
+
+    def on_copy(self, _, text, algo):
+        self.get_active_window().get_clipboard().set(text)
+        self.toast_overlay.add_toast(Adw.Toast(title=COPY_TOAST_TITLE.format(algo), timeout=1))
+
+
+    def compute_hashes(self, filepaths):
+        pref_page = Adw.PreferencesPage()
+
+        for path in filepaths:
+            group = Adw.PreferencesGroup(title=os.path.basename(path))
+            try:
+                with open(path, 'rb') as f:
+                    for algo in ALGORITHMS:
+                        hash_val = hashlib.file_digest(f, algo).hexdigest()
+                        row = self.create_row(algo.upper(), hash_val)
+                        GLib.idle_add(group.add, row)
+                        f.seek(0)
+            except Exception as e:
+                group.set_description(RESULTS_ERR_DESC.format(e))
+
+            GLib.idle_add(pref_page.add, group)
+
+        GLib.idle_add(self.display_results, pref_page)
+
+
+    def display_results(self, content):
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=content)
+        self.replace_stack_child("results", scroll)
+
+
+    def get_selected_files(self):        
+        paths = []
+        for uri in os.getenv('NAUTILUS_SCRIPT_SELECTED_URIS', '').split():
+            if os.path.isfile(path := unquote(urlparse(uri).path)):
+                paths.append(path)
+        return paths
+
+
+if __name__ == '__main__':
+    FileHashesApp().run([])
